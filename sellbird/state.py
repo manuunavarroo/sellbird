@@ -9,7 +9,10 @@ list tracked with SQLite's ``PRAGMA user_version`` so existing user DBs
 upgrade cleanly in place.
 """
 
+import asyncio
 import json
+import sqlite3
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -145,6 +148,45 @@ def _norm(value: str | None) -> str:
 
 
 # ── Schema migrations ─────────────────────────────────────────────────
+
+
+async def _set_wal(db) -> None:
+    """Switch to WAL, waiting out other connections doing the same.
+
+    On a brand-new file, SQLite can answer SQLITE_BUSY to the switch at once,
+    without its busy handler, when another connection is mid-switch; the
+    dashboard's first load opens several at the same moment.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_SECONDS
+    while True:
+        try:
+            await db.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            await asyncio.sleep(0.05)
+
+
+def _sql_statements(script: str) -> list[str]:
+    """Split a migration script into complete statements, trigger bodies intact.
+
+    Cuts at a ';' only where SQLite agrees a statement ends, so semicolons
+    inside a CREATE TRIGGER ... BEGIN ... END body, a string or a comment
+    don't split it. Trailing comments and whitespace are dropped.
+    """
+    statements: list[str] = []
+    start = 0
+    for i, char in enumerate(script):
+        if char == ";" and sqlite3.complete_statement(script[start:i + 1]):
+            statements.append(script[start:i + 1].strip())
+            start = i + 1
+    rest = script[start:]
+    if any(line.strip() and not line.strip().startswith("--") for line in rest.splitlines()):
+        raise ValueError("migration script ends with an incomplete statement")
+    return statements
+
+
 # Each entry is an idempotent SQL script. The index into this list + 1 is
 # the schema version stored in PRAGMA user_version. Never edit or reorder
 # released migrations — append new ones.
@@ -745,17 +787,34 @@ class StateManager:
         async with self._connect() as db:
             # WAL is persistent in the DB file: readers (dashboard) never
             # block the writer (agent) and vice versa.
-            await db.execute("PRAGMA journal_mode=WAL")
+            await _set_wal(db)
             await db.execute("PRAGMA synchronous=NORMAL")
 
             async with db.execute("PRAGMA user_version") as cursor:
                 (version,) = await cursor.fetchone()
 
             for target, script in enumerate(MIGRATIONS, start=1):
-                if version < target:
-                    await db.executescript(script)
-                    await db.execute(f"PRAGMA user_version = {target}")
+                if version >= target:
+                    continue
+                # Two first requests (dashboard panels, or the agent and the
+                # dashboard) can both see the old version. Take the write lock
+                # first, then re-read the version under it, so only one of them
+                # runs each migration; the other finds it done and moves on.
+                await db.execute("BEGIN IMMEDIATE")
+                try:
+                    async with db.execute("PRAGMA user_version") as cursor:
+                        (version,) = await cursor.fetchone()
+                    if version < target:
+                        # Not executescript: it commits first, which would
+                        # drop the lock taken above.
+                        for statement in _sql_statements(script):
+                            await db.execute(statement)
+                        await db.execute(f"PRAGMA user_version = {target}")
+                        version = target
                     await db.commit()
+                except BaseException:
+                    await db.rollback()
+                    raise
 
     # ── Companies ──
 

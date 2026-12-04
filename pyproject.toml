@@ -35,6 +35,9 @@ dependencies = [
     "pydantic>=2.5,<3",
     "pytz>=2024.1",
     "fastapi>=0.115,<1",
+    # fastapi (0.164, 0.165) calls opentelemetry's _logs.get_logger() with positional
+    # arguments that 1.46 made keyword-only: every dashboard request 500s.
+    "opentelemetry-api<1.46",
     "uvicorn>=0.34,<1",
     "mcp>=2.3,<3",
 ]
